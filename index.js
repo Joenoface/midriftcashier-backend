@@ -188,6 +188,80 @@ app.get('/sales/all', authenticateToken, async (req, res) => {
   }
 });
 
+// ==================== ADMIN ONLY MIDDLEWARE ====================
+const adminOnly = (req, res, next) => {
+  if (req.user.role !== 'admin') return res.status(403).json({ success: false, error: 'Admin access only' });
+  next();
+};
+
+// ==================== ADMIN DASHBOARD STATS ====================
+app.get('/admin/stats', authenticateToken, adminOnly, async (req, res) => {
+  try {
+    const [sales] = await pool.execute('SELECT * FROM daily_sales');
+    const totalVariance = sales.reduce((sum, s) => sum + (s.variance || 0), 0);
+    const shortDays = sales.filter(s => (s.variance || 0) < 0).length;
+    const totalCash = sales.reduce((sum, s) => sum + (s.cash_sales || 0), 0);
+    const avgVariance = sales.length ? (totalVariance / sales.length).toFixed(2) : 0;
+
+    res.json({
+      success: true,
+      data: {
+        totalVariance,
+        totalSales: sales.length,
+        shortDays,
+        totalCash,
+        avgVariance,
+        insight: shortDays > 5 ? "⚠️ Critical: Multiple cashiers have recurring shorts – training recommended" : "System is stable"
+      }
+    });
+  } catch (err) { handleError(res, err); }
+});
+
+// ==================== ALL USERS (Admin) ====================
+app.get('/admin/users', authenticateToken, adminOnly, async (req, res) => {
+  const [users] = await pool.execute('SELECT id, username, full_name, role, created_at FROM users');
+  res.json({ success: true, data: users });
+});
+
+// CREATE USER
+app.post('/admin/users', authenticateToken, adminOnly, async (req, res) => {
+  const { username, password, full_name, role } = req.body;
+  const hash = await bcrypt.hash(password, 10);
+  await pool.execute('INSERT INTO users (username, password_hash, full_name, role) VALUES (?, ?, ?, ?)', [username, hash, full_name, role]);
+  res.json({ success: true, message: 'User created' });
+});
+
+// DELETE USER
+app.delete('/admin/users/:id', authenticateToken, adminOnly, async (req, res) => {
+  await pool.execute('DELETE FROM users WHERE id = ?', [req.params.id]);
+  res.json({ success: true });
+});
+
+// ==================== ALL SALES WITH FILTERS ====================
+app.get('/admin/sales', authenticateToken, adminOnly, async (req, res) => {
+  const { dateFrom, dateTo, userId } = req.query;
+  let query = 'SELECT ds.*, u.full_name FROM daily_sales ds JOIN users u ON ds.user_id = u.id WHERE 1=1';
+  const params = [];
+  if (dateFrom) { query += ' AND sale_date >= ?'; params.push(dateFrom); }
+  if (dateTo) { query += ' AND sale_date <= ?'; params.push(dateTo); }
+  if (userId) { query += ' AND user_id = ?'; params.push(userId); }
+  query += ' ORDER BY sale_date DESC';
+
+  const [rows] = await pool.execute(query, params);
+  res.json({ success: true, data: rows });
+});
+
+// CSV EXPORT
+app.get('/admin/export/csv', authenticateToken, adminOnly, async (req, res) => {
+  const [rows] = await pool.execute('SELECT * FROM daily_sales ds JOIN users u ON ds.user_id = u.id');
+  let csv = 'Date,Cashier,Cash Sales,Non-Cash,Payouts,Closing,Variance\n';
+  rows.forEach(r => {
+    csv += `${r.sale_date},${r.full_name},${r.cash_sales},${r.non_cash_sales},${r.payouts},${r.closing_balance},${r.variance}\n`;
+  });
+  res.header('Content-Type', 'text/csv');
+  res.attachment('midriftcashier-sales.csv');
+  res.send(csv);
+});
 // ==================== START SERVER ====================
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => {
